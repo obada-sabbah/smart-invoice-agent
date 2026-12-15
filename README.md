@@ -4,18 +4,38 @@ An AI system that records **purchase invoices** for Saudi companies. An employee
 
 نظام بالذكاء الاصطناعي بيسجّل **فواتير المشتريات** للشركات السعودية. الموظف بيصوّر الفاتورة وبيبعتها للبوت، والنظام بيقرأها، بيفحص الضريبة، بيحفظها بالشيت وعلى Drive، وبيبعت تقارير.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="Smart Invoice Agent demo" width="720">
+</p>
+
 ## How it works
 
+```mermaid
+flowchart LR
+    A["📱 Employee<br/>sends invoice photo / PDF<br/>or a question (text / voice)"] --> B["🤖 Telegram bot"]
+    B --> C{"n8n<br/>main workflow"}
+    C --> Q["🔳 qr-decoder<br/>reads ZATCA QR"]
+    C --> G["🧠 Gemini<br/>reads the invoice"]
+    G -. "if it fails" .-> CL["🧠 Claude<br/>fallback"]
+    Q --> V["✅ Checks<br/>buyer VAT · 15% · totals<br/>QR match · duplicates<br/>restricted VAT"]
+    G --> V
+    CL --> V
+    V --> D["📁 Google Drive<br/>file archived by month"]
+    D --> S["📊 Google Sheets<br/>one row per invoice"]
+    S --> R["💬 Reply to employee"]
+    C --> AG["💡 Q&A agent<br/>Claude + search tool"]
+    AG --> S
+    S --> W["🗓️ Reports workflow<br/>weekly · quarterly VAT (Excel)<br/>deadline reminder"]
+    S --> DB["📈 Dashboard page"]
 ```
-Telegram bot ──► n8n (self-hosted, Oracle Cloud)
-                  ├─ qr-decoder service ── reads the ZATCA QR (seller, VAT no., totals)
-                  ├─ Gemini (first) ─► Claude (fallback) ── reads the invoice
-                  ├─ checks: buyer VAT, 15% VAT, totals, QR match, duplicates, restricted VAT
-                  ├─ Google Drive ── invoice file archived by month
-                  └─ Google Sheets ── one row per invoice (+ link to the file)
-Reports ──► weekly report, quarterly VAT report (Excel), VAT deadline reminder
-Q&A agent ──► employees ask questions (text or voice) about invoices
-```
+
+## Screenshots
+
+| Employee sends an invoice | Ask questions in Arabic | Expenses dashboard |
+|---|---|---|
+| ![Bot](docs/bot-demo.jpg) | ![Agent](docs/agent-demo.jpg) | ![Dashboard](docs/dashboard-demo.jpg) |
+
+*Images from the demo video. All company names and numbers are examples.*
 
 ## Features
 
