@@ -1,0 +1,3249 @@
+{
+  "name": "Invoice Agent - Main",
+  "nodes": [
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $runIndex > 0 ? 'models/gemini-3.5-flash' : 'models/gemini-3.5-flash-lite' }}"
+        },
+        "text": "={{ $('Company Settings').first().json.invoice_prompt }}",
+        "inputType": "binary",
+        "binaryPropertyName": "={{ Object.keys($binary)[0] }}",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1120,
+        816
+      ],
+      "id": "b6baf492-e5e0-461a-9eb7-eb96d94ea14b",
+      "name": "Analyze an image",
+      "retryOnFail": true,
+      "waitBetweenTries": 1000,
+      "maxTries": 2,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "CRED_GEMINI",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// 1) خذ النص من Gemini أو Claude (الاثنين إلهم شكل مختلف)\nconst S = $('Company Settings').first().json;\nconst c = $json.content;\nlet text = '';\nlet model = 'gemini';\nif (c && Array.isArray(c.parts)) {\n  text = c.parts.map(p => p.text || '').join('');\n} else if (Array.isArray(c)) {\n  text = c.map(p => p.text || '').join('');\n  model = 'claude';\n} else if (typeof c === 'string') {\n  text = c;\n  model = 'claude';\n} else {\n  text = String($json.text || $json.output || '');\n  model = 'claude';\n}\n\n// 2) شيل علامات json وخذ أول { ... } وحوّله لـ JSON حقيقي\nconst clean = text.replace(/```json/g, '').replace(/```/g, '').trim();\nconst m = clean.match(/\\{[\\s\\S]*\\}/);\nconst inv = JSON.parse(m ? m[0] : clean);\n\n// 3) نظّف الأرقام الضريبية\nconst toDigits = s => String(s ?? '')\n  .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))\n  .replace(/[^0-9]/g, '');\ninv.vendor_vat_number = toDigits(inv.vendor_vat_number) || null;\ninv.buyer_vat_number  = toDigits(inv.buyer_vat_number)  || null;\n\n// 3b) الإشعار الدائن: إذا أي مبلغ سالب، كل المبالغ بتصير سالبة (عشان تنخصم)\nconst isCredit = ['subtotal', 'vat', 'total'].some(k => inv[k] != null && Number(inv[k]) < 0);\nif (isCredit) {\n  for (const k of ['subtotal', 'vat', 'total']) {\n    if (inv[k] != null) inv[k] = -Math.abs(Number(inv[k]));\n  }\n}\n\n// 3c) رمز QR السعودي (من خدمة qr-decoder): هو المرجع لاسم المورّد ورقمه والمبالغ\nlet Q = null;\ntry { Q = $('Read QR').first().json; } catch (e) { Q = null; }\nconst z = Q && Q.zatca;\nconst qrIssues = [];\nif (Q && Q.found) inv.has_qr = true;\nif (z) {\n  if (z.seller_name) inv.vendor = z.seller_name;\n  if (/^3[0-9]{13}3$/.test(z.vat_number || '') && z.vat_number !== S.company_vat) inv.vendor_vat_number = z.vat_number;\n  const near = (a, b) => Math.abs(Math.abs(Number(a)) - Math.abs(Number(b))) <= 0.05;\n  if (z.total != null) {\n    if (inv.total == null) inv.total = isCredit ? -z.total : z.total;\n    else if (!near(inv.total, z.total)) qrIssues.push('المجموع المكتوب (' + inv.total + ') غير مطابق لرمز QR (' + z.total + ')');\n  }\n  if (z.vat != null) {\n    if (inv.vat == null) inv.vat = isCredit ? -z.vat : z.vat;\n    else if (!near(inv.vat, z.vat)) qrIssues.push('الضريبة المكتوبة (' + inv.vat + ') غير مطابقة لرمز QR (' + z.vat + ')');\n  }\n  if (inv.subtotal == null && inv.total != null && inv.vat != null) inv.subtotal = Math.round((inv.total - inv.vat) * 100) / 100;\n  if (!inv.date && z.timestamp) inv.date = String(z.timestamp).slice(0, 10);\n}\n\nconst COMPANY_VAT = S.company_vat;\nconst RATE = Number(S.vat_rate) || 0.15;\n\n// 4) الفحوصات (أي وحدة منها بتخلي الفاتورة \"مراجعة\")\nconst issues = [];\nif (!/^3[0-9]{13}3$/.test(inv.vendor_vat_number || '')) issues.push('الرقم الضريبي للمورّد غير موجود أو غير صحيح');\nif (inv.vendor_vat_number === COMPANY_VAT) issues.push('رقم المورّد الضريبي نفس رقم شركتنا (قراءة خاطئة)');\nif (inv.buyer_vat_number !== COMPANY_VAT) issues.push('الفاتورة ليست صادرة باسم الشركة');\nif (inv.subtotal != null && inv.vat != null && inv.total != null) {\n  if (Math.abs(inv.subtotal + inv.vat - inv.total) > 0.05) issues.push('المبلغ قبل الضريبة + الضريبة لا يساوي المجموع');\n  if (Math.abs(inv.subtotal * RATE - inv.vat) > 0.05) issues.push('الضريبة ليست ' + Math.round(RATE * 100) + '%');\n} else {\n  issues.push('مبالغ ناقصة أو غير واضحة');\n}\nif (inv.confidence === 'low') issues.push('الصورة غير واضحة');\nissues.push(...qrIssues);\n\n// 4b) اسم المورّد: إذا فاضي، بنعلّم الفاتورة للمراجعة وبنحط اسم مؤقت فيه الرقم الضريبي\ninv.vendor = String(inv.vendor ?? '').trim();\nif (!inv.vendor || /^(null|undefined|n\\/a|-)$/i.test(inv.vendor)) {\n  issues.push('اسم المورّد غير واضح، كمّله بالشيت');\n  inv.vendor = 'مورد غير معروف - ' + (inv.vendor_vat_number || 'بدون رقم');\n}\n\n// 5) ملاحظات (ما بتغيّر الحالة، بس بتنكتب للموظف وبالشيت)\nconst notes = [];\nconst restricted = (S.restricted_categories || []).includes(inv.category);\nif (restricted) notes.push('ضريبة الأكل والضيافة والترفيه غير قابلة للخصم حسب اللائحة، فما انحسبت مستردة (راجع المحاسب إذا الحالة مختلفة)');\nif (S.warn_missing_qr && inv.has_qr === false) notes.push('الفاتورة بدون رمز QR: اطلب من المورّد فاتورة إلكترونية');\n\n// 6) النتيجة\nconst ok = issues.length === 0;\nconst status = ok ? (isCredit ? 'Credit note' : 'OK') : 'Needs review';\nconst allNotes = [...issues, ...notes];\nif (ok && isCredit) allNotes.unshift('إشعار دائن (مرتجع أو خصم) بينخصم من المصاريف');\nreturn {\n  json: {\n    ...inv,\n    invoice_key: (inv.vendor_vat_number || inv.vendor) + '-' + inv.invoice_no,\n    recoverable_vat: ok && !restricted ? inv.vat : 0,\n    status,\n    issues: allNotes.join('، '),\n    notes: notes.join('\\n'),\n    restricted,\n    read_by: model + (z ? '+qr' : ''),\n    qr_phase: z ? z.phase : null,\n    attempt: $runIndex + 1\n  },\n  // نرجّع الملف الأصلي عشان لو بدنا نعيد القراءة\n  binary: $('Telegram Trigger').item.binary\n};\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2208,
+        144
+      ],
+      "id": "7b5b0f54-7657-4d9f-b48f-15e1a565a9e4",
+      "name": "Parse & Validate",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "Invoices",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Invoices",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "category": "={{ $('Parse & Validate').item.json.category }}",
+            "date": "={{ $('Parse & Validate').item.json.date }}",
+            "invoice_key": "={{ $('Parse & Validate').item.json.invoice_key }}",
+            "invoice_no": "={{ $('Parse & Validate').item.json.invoice_no }}",
+            "issues": "={{ $('Parse & Validate').item.json.issues }}",
+            "received_at": "={{ $now.setZone('Asia/Riyadh').toFormat('yyyy-MM-dd HH:mm') }}",
+            "recoverable_vat": "={{ $('Parse & Validate').item.json.recoverable_vat }}",
+            "sender": "={{ $('Telegram Trigger').item.json.message.from.first_name + ' ' + ($('Telegram Trigger').item.json.message.from.last_name || '') + ' (' + $('Telegram Trigger').item.json.message.from.id + ')' }}",
+            "status": "={{ $('Parse & Validate').item.json.status }}",
+            "subtotal": "={{ $('Parse & Validate').item.json.subtotal }}",
+            "total": "={{ $('Parse & Validate').item.json.total }}",
+            "vat": "={{ $('Parse & Validate').item.json.vat }}",
+            "vendor": "={{ $('Parse & Validate').item.json.vendor }}",
+            "vendor_vat_number": "={{ $('Parse & Validate').item.json.vendor_vat_number }}",
+            "file_link": "={{ $('Upload Invoice').item.json.webViewLink || '' }}"
+          },
+          "matchingColumns": [
+            "invoice_key"
+          ],
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "invoice_key",
+              "id": "invoice_key",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "received_at",
+              "id": "received_at",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "invoice_no",
+              "id": "invoice_no",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "date",
+              "id": "date",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vendor",
+              "id": "vendor",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vendor_vat_number",
+              "id": "vendor_vat_number",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "category",
+              "id": "category",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "subtotal",
+              "id": "subtotal",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vat",
+              "id": "vat",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "total",
+              "id": "total",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "recoverable_vat",
+              "id": "recoverable_vat",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "status",
+              "id": "status",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "issues",
+              "id": "issues",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "sender",
+              "id": "sender",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "file_link",
+              "id": "file_link",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        4400,
+        112
+      ],
+      "id": "d314abda-8d0f-4aff-a1cb-d68a975fba26",
+      "name": "Append or update row in sheet",
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {
+          "download": true,
+          "imageSize": "large"
+        }
+      },
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.5,
+      "position": [
+        -448,
+        880
+      ],
+      "id": "10f939b6-a4a9-4162-ba25-d00a3deae05b",
+      "name": "Telegram Trigger",
+      "webhookId": "4122960d-1c80-413a-8b30-a6c5a827c5c0",
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1a2b3c4-0001-4a00-9000-000000000001",
+              "leftValue": "={{ $('Telegram Trigger').isExecuted }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "0ed5943e-d3fa-47b2-8066-d4e7e35f2978",
+      "name": "From Telegram?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4784,
+        64
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "={{ String($json.status === 'Credit note'\n  ? '🔄 إشعار دائن (مرتجع أو خصم) انسجّل\\n🏢 ' + $json.vendor + '\\n🧾 رقم: ' + $json.invoice_no + '\\n➖ رح ينخصم من المصاريف: ' + Math.abs($json.total) + ' ريال\\n➖ ومن الضريبة المستردة: ' + Math.abs($json.recoverable_vat) + ' ريال'\n  : $json.status === 'OK'\n  ? '✅ تم تسجيل الفاتورة\\n🏢 ' + $json.vendor + '\\n🧾 رقم الفاتورة: ' + $json.invoice_no + '\\n💰 المجموع: ' + $json.total + ' ريال\\n💵 الضريبة المستردة: ' + $json.recoverable_vat + ' ريال' + ($('Parse & Validate').item.json.notes ? '\\n\\n📝 ' + $('Parse & Validate').item.json.notes : '')\n  : '⚠️ الفاتورة انحفظت بس بحاجة لمراجعة\\n🏢 ' + ($json.vendor || 'غير معروف') + '\\n💰 المجموع: ' + ($json.total ?? '-') + ' ريال\\n❗ السبب: ' + $json.issues).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}",
+        "replyMarkup": "replyKeyboard",
+        "replyKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "📊 Excel",
+                    "additionalFields": {}
+                  },
+                  {
+                    "text": "📈 Dashboard",
+                    "additionalFields": {}
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "replyKeyboardOptions": {
+          "resize_keyboard": true
+        },
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "reply_to_message_id": "={{ $('Telegram Trigger').item.json.message.message_id }}"
+        }
+      },
+      "id": "1232eec9-9737-4ecd-812d-5b98c15b580b",
+      "name": "Reply to Employee",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        5152,
+        64
+      ],
+      "webhookId": "e1ebd9ed-687e-4a30-982d-db81775082b8",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "p1d2f3a4-0002-4a00-9000-000000000002",
+              "leftValue": "={{ $binary[Object.keys($binary)[0]]?.mimeType }}",
+              "operator": {
+                "operation": "equals",
+                "type": "string"
+              },
+              "rightValue": "application/pdf"
+            }
+          ],
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "144ed8ff-7988-48ce-98cf-3d518df995a5",
+      "name": "Is PDF?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        896,
+        784
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "document",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $runIndex > 0 ? 'models/gemini-3.5-flash' : 'models/gemini-3.5-flash-lite' }}"
+        },
+        "text": "={{ $('Company Settings').first().json.invoice_prompt }}",
+        "inputType": "binary",
+        "binaryPropertyName": "={{ Object.keys($binary)[0] }}",
+        "options": {
+          "maxOutputTokens": 1500
+        }
+      },
+      "id": "b6265b40-7330-4b17-bb85-917495c61e1b",
+      "name": "Analyze a document",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1120,
+        480
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "CRED_GEMINI",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "a11owed0-0003-4a00-9000-000000000003",
+              "leftValue": "={{ $('Company Settings').first().json.allowed_senders.includes(String($json.message.from.id)) }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "1b4c1e60-4b8b-42d9-91bb-1a28ab4a604c",
+      "name": "Allowed sender?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -224,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "hasf11e0-0004-4a00-9000-000000000004",
+              "leftValue": "={{ Object.keys($binary || {}).length > 0 && !$json.message.voice && !$json.message.audio }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "f896cc2b-d7d0-4da4-abf7-0434bb4d3a8e",
+      "name": "Has file?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        672,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.message.chat.id }}",
+        "text": "⛔ غير مصرّح لك باستخدام هذا البوت.\nإذا كنت موظفاً بالشركة، تواصل مع الإدارة لإضافتك.",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "c9b50d1f-7598-48cf-be82-9e5aac5ad7f4",
+      "name": "Reply Not Allowed",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1072
+      ],
+      "webhookId": "07333177-061c-47a8-b45a-7d0bf1f7fdfb",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.message.chat.id }}",
+        "text": "📎 ابعتلي صورة أو ملف PDF للفاتورة عشان أسجّلها.\n\nأو استعمل الأزرار تحت 👇\n📊 Excel: ملف الفواتير المحدّث\n📈 Dashboard: لوحة المصاريف\n💰 واكتب ملخص لملخص سريع بالشات",
+        "replyMarkup": "replyKeyboard",
+        "replyKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "📊 Excel",
+                    "additionalFields": {}
+                  },
+                  {
+                    "text": "📈 Dashboard",
+                    "additionalFields": {}
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "replyKeyboardOptions": {
+          "resize_keyboard": true
+        },
+        "additionalFields": {
+          "appendAttribution": false,
+          "reply_to_message_id": "={{ $json.message.message_id }}"
+        }
+      },
+      "id": "ff979b96-bcaa-43c4-8d53-e9e9681e05aa",
+      "name": "Reply No File",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1120,
+        1440
+      ],
+      "webhookId": "51615d52-cfbb-499f-94f2-1b369ab06f86",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "err0tg00-0005-4a00-9000-000000000005",
+              "leftValue": "={{ $('Telegram Trigger').isExecuted }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "3edf7bfa-b54f-4ab6-a37d-df87750da7bd",
+      "name": "Error From Telegram?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4688,
+        592
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "⚠️ ما قدرت أقرأ الفاتورة هاي أو أسجّلها.\n📸 جرّب تبعت صورة أوضح (أو ابعتها كملف)، وإذا تكررت المشكلة بلّغ الإدارة.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "reply_to_message_id": "={{ $('Telegram Trigger').item.json.message.message_id }}"
+        }
+      },
+      "id": "9847f7e6-3683-49e3-9841-a6b6a429ae98",
+      "name": "Reply Error",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        4912,
+        592
+      ],
+      "webhookId": "8f69ccd6-1920-48b9-afa5-790da867c6bf",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "f0cmd000-0006-4a00-9000-000000000006",
+              "leftValue": "={{ /^\\/?fn$|excel|اكسل|إكسل/i.test(String($json.message.text || '').trim()) }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "cb578652-0647-43cb-88a1-db2f3662a4b5",
+      "name": "Is fn?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        880
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "options": {
+          "googleFileConversion": {
+            "conversion": {
+              "sheetsToFormat": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            }
+          },
+          "fileName": "={{ 'Invoices_' + $now.setZone('Asia/Riyadh').toFormat('yyyy-MM-dd_HHmm') + '.xlsx' }}"
+        }
+      },
+      "id": "6f70b9bf-71a7-4ffe-b5db-3ed6634dcb84",
+      "name": "Download Excel",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        224,
+        1824
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "sendDocument",
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "binaryData": true,
+        "additionalFields": {
+          "caption": "📊 ملف الفواتير المحدّث",
+          "fileName": "={{ 'Invoices_' + $now.setZone('Asia/Riyadh').toFormat('yyyy-MM-dd_HHmm') + '.xlsx' }}",
+          "reply_to_message_id": "={{ $('Telegram Trigger').item.json.message.message_id }}"
+        }
+      },
+      "id": "f2e2f1e8-cd75-4463-b7fa-82e98a4f9a14",
+      "name": "Send Excel",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        1824
+      ],
+      "webhookId": "83855c01-f9f2-4fb6-8d23-8553df38395f",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "months",
+              "triggerAtMinute": 5
+            }
+          ]
+        },
+        "misfirePolicy": "coalesce"
+      },
+      "id": "bd050fb4-87ba-4b3a-90e3-8465fef88796",
+      "name": "Month End",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -448,
+        2272
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "options": {
+          "googleFileConversion": {
+            "conversion": {
+              "sheetsToFormat": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            }
+          },
+          "fileName": "={{ 'Invoices_' + $now.setZone('Asia/Riyadh').minus({ months: 1 }).toFormat('yyyy-MM') + '.xlsx' }}"
+        }
+      },
+      "id": "37681da0-0011-4365-b7b2-f43cddd5aa63",
+      "name": "Download Month Excel",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        -224,
+        2272
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// قائمة المستلمين لملف آخر الشهر\n// ⚠️ لازم تكون نفس القائمة اللي بـ 'Allowed sender?'\nconst ids = [\n  '111111111', // Admin\n  '222222222', // Manager\n];\n\nconst bin = $input.first().binary;\nreturn ids.map(id => ({ json: { chat_id: id }, binary: bin }));"
+      },
+      "id": "f081d4c3-4b99-43d9-b462-4360824a6700",
+      "name": "Recipients",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        2272
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "sendDocument",
+        "chatId": "={{ $json.chat_id }}",
+        "binaryData": true,
+        "additionalFields": {
+          "caption": "={{ '📅 ' + $now.setZone('Asia/Riyadh').toFormat('yyyy-MM-dd') + '\\n✅ انتهى شهر ' + $now.setZone('Asia/Riyadh').minus({ months: 1 }).setLocale('ar').toFormat('MMMM yyyy') + '\\n📊 هاد ملف فواتير الشهر كامل\\n🆕 فتحنا ملف جديد للشهر الجاي' }}",
+          "fileName": "={{ 'Invoices_' + $now.setZone('Asia/Riyadh').minus({ months: 1 }).toFormat('yyyy-MM') + '.xlsx' }}"
+        }
+      },
+      "id": "9e3669f7-f554-4117-a671-e048754efef2",
+      "name": "Send Month File",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        224,
+        2272
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "webhookId": "5dbe7a92-ae85-4a18-a409-23a6b83161a7",
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "clear",
+        "documentId": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "keepFirstRow": true
+      },
+      "id": "c2ac6143-62ef-4263-b94e-6d008c5ff8a1",
+      "name": "Clear Invoices Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        896,
+        2272
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "rerd0000-0007-4a00-9000-000000000007",
+              "leftValue": "={{ $json.status === 'Needs review' && $runIndex === 0 && !String($json.issues).includes('ليست صادرة باسم الشركة') }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "af27f359-c9c1-4b3b-9f0c-a64003473e98",
+      "name": "Re-read?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2608,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "invoice_key",
+              "lookupValue": "={{ $json.invoice_key }}"
+            }
+          ]
+        },
+        "options": {
+          "returnFirstMatch": true
+        }
+      },
+      "id": "3627ec90-645b-45c3-af47-99a829c8c235",
+      "name": "Find Duplicate",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2832,
+        16
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "dup00000-0008-4a00-9000-000000000008",
+              "leftValue": "={{ $json.invoice_key }}",
+              "operator": {
+                "operation": "notEmpty",
+                "singleValue": true,
+                "type": "string"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "cdc1b40c-5aef-4e7e-bb8b-7fbfe439d3be",
+      "name": "Already saved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3056,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "={{ String('⚠️ هاي الفاتورة مسجّلة من قبل، وما رح أسجّلها مرة ثانية\\n🧾 رقم الفاتورة: ' + $json.invoice_no + '\\n🏢 ' + $json.vendor + '\\n💰 المجموع: ' + $json.total + ' ريال\\n📅 انسجلت: ' + $json.received_at + '\\n👤 من: ' + $json.sender).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "reply_to_message_id": "={{ $('Telegram Trigger').item.json.message.message_id }}"
+        }
+      },
+      "id": "94de4cec-983b-4de0-82b8-9f88e480ef4f",
+      "name": "Reply Duplicate",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        3280,
+        -80
+      ],
+      "webhookId": "9d4f9324-33b3-4aac-983f-cab61d1d1e7c",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "297bceeb-a2b4-47e4-9be3-672374b5d3ea",
+      "name": "On Workflow Crash",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -448,
+        2496
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "111111111",
+        "text": "={{ String('🚨 نظام الفواتير وقع!\\n📍 Node: ' + ($json.execution?.lastNodeExecuted || '-') + '\\n❗ ' + ($json.execution?.error?.message || 'غير معروف') + '\\n🔗 ' + ($json.execution?.url || '')).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "b41583ce-1f6f-4f58-9670-4e1f0c5c82b7",
+      "name": "Alert Admin (crash)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        -224,
+        2496
+      ],
+      "webhookId": "907ff1a1-94c4-49d7-abba-d3d45547e48c",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "111111111",
+        "text": "={{ String('⚠️ فاتورة فشلت وما انسجلت\\n👤 من: ' + $('Telegram Trigger').item.json.message.from.first_name + ' ' + ($('Telegram Trigger').item.json.message.from.last_name || '') + '\\n❗ ' + String($('Error From Telegram?').item.json.error?.message || $('Error From Telegram?').item.json.error || 'غير معروف').slice(0, 300) + '\\n🔗 https://your-n8n-domain.com/workflow/sKx2o8DQAH1luJjk/executions/' + $execution.id).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "9bc4c183-5480-46df-a44e-ff04a675fa00",
+      "name": "Alert Admin (invoice failed)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        5152,
+        448
+      ],
+      "webhookId": "041b94cc-9a57-436d-8893-215b1e5035b4",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "summ0000-0009-4a00-9000-000000000009",
+              "leftValue": "={{ /^\\s*\\/?(ملخص|summary)\\s*$/i.test(String($json.message.text || '')) }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "44c8824b-8524-4299-b747-2f10df27a654",
+      "name": "Is summary?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        448,
+        1120
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "options": {}
+      },
+      "id": "19602d80-3a64-4619-aa85-12cc83a43bff",
+      "name": "Read All Invoices",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        672,
+        1632
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ملخص مصاريف الشهر (بدون AI)\nconst rows = $input.all().map(i => i.json).filter(r => r.invoice_key);\nconst num = v => Number(v) || 0;\nconst fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: 2 });\nconst now = $now.setZone('Asia/Riyadh');\nconst month = now.setLocale('ar').toFormat('MMMM yyyy');\n\nif (rows.length === 0) {\n  return [{ json: { text: '📭 ما في فواتير مسجّلة لشهر ' + month + ' لسا.' } }];\n}\n\nconst catAr = { Fuel: 'وقود', Food: 'طعام', Maintenance: 'صيانة', 'Office Supplies': 'مستلزمات مكتبية', Utilities: 'خدمات (كهرباء/مياه)', Transport: 'نقل', Other: 'أخرى' };\n\nlet total = 0, vat = 0, recoverable = 0, reviewCount = 0, reviewVat = 0, creditCount = 0, creditTotal = 0;\nconst byCat = {}, byVendor = {};\nfor (const r of rows) {\n  total += num(r.total);\n  vat += num(r.vat);\n  recoverable += num(r.recoverable_vat);\n  if (r.status === 'Needs review') { reviewCount++; reviewVat += num(r.vat); }\n  if (r.status === 'Credit note') { creditCount++; creditTotal += num(r.total); }\n  const c = catAr[r.category] || r.category || 'أخرى';\n  byCat[c] = (byCat[c] || 0) + num(r.total);\n  const v = r.vendor || 'غير معروف';\n  byVendor[v] = (byVendor[v] || 0) + num(r.total);\n}\n\nconst catLines = Object.entries(byCat).sort((a, b) => b[1] - a[1])\n  .map(([c, t]) => '• ' + c + ': ' + fmt(t) + ' ريال');\nconst vendorLines = Object.entries(byVendor).sort((a, b) => b[1] - a[1]).slice(0, 3)\n  .map(([v, t], i) => (i + 1) + '. ' + v + ': ' + fmt(t) + ' ريال');\n\nlet text = '📊 ملخص مصاريف ' + month + '\\n';\ntext += '(حتى ' + now.toFormat('yyyy-MM-dd HH:mm') + ')\\n\\n';\ntext += '🧾 عدد الفواتير: ' + rows.length + '\\n';\ntext += '💰 صافي المصروف: ' + fmt(total) + ' ريال\\n';\ntext += '🧮 صافي الضريبة: ' + fmt(vat) + ' ريال\\n';\ntext += '💵 الضريبة المستردة: ' + fmt(recoverable) + ' ريال\\n';\nif (creditCount > 0) {\n  text += '🔄 إشعارات دائنة: ' + creditCount + ' (انخصم ' + fmt(Math.abs(creditTotal)) + ' ريال)\\n';\n}\nif (reviewCount > 0) {\n  text += '⚠️ بحاجة مراجعة: ' + reviewCount + ' فاتورة (ضريبتها ' + fmt(reviewVat) + ' ريال غير محسوبة)\\n';\n}\ntext += '\\n📂 حسب التصنيف:\\n' + catLines.join('\\n');\ntext += '\\n\\n🏢 أكبر 3 موردين:\\n' + vendorLines.join('\\n');\n\nreturn [{ json: { text } }];"
+      },
+      "id": "fd7ff689-4e3c-4846-999f-3fa8ce7aedf1",
+      "name": "Build Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        1632
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').first().json.message.chat.id }}",
+        "text": "={{ String($json.text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "reply_to_message_id": "={{ $('Telegram Trigger').first().json.message.message_id }}"
+        }
+      },
+      "id": "37daa5e9-ed91-4d98-84e7-cfb7a05b307f",
+      "name": "Send Summary",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1120,
+        1632
+      ],
+      "webhookId": "7110d0ab-e62b-458a-916e-9d33e154f6de",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "options": {}
+      },
+      "id": "12052e36-c195-4aee-b3d1-e32d900adf6f",
+      "name": "Read Month Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        448,
+        2272
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "History"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "invoice_key",
+              "id": "invoice_key",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "received_at",
+              "id": "received_at",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "invoice_no",
+              "id": "invoice_no",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "date",
+              "id": "date",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vendor",
+              "id": "vendor",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vendor_vat_number",
+              "id": "vendor_vat_number",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "category",
+              "id": "category",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "subtotal",
+              "id": "subtotal",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vat",
+              "id": "vat",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "total",
+              "id": "total",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "recoverable_vat",
+              "id": "recoverable_vat",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "status",
+              "id": "status",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "issues",
+              "id": "issues",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "sender",
+              "id": "sender",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "value": {}
+        },
+        "options": {
+          "cellFormat": "RAW",
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "38e6123d-3b3c-4449-8348-f22a7258744b",
+      "name": "Append to History",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        672,
+        2272
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "path": "invoices-dashboard",
+        "responseMode": "responseNode",
+        "options": {
+          "ignoreBots": true,
+          "onlyRunIf": "={{ $json.query.key === 'CHANGE_ME_DASHBOARD_KEY' }}"
+        }
+      },
+      "id": "bd4b3a1b-16db-4848-8772-451ad4b890bc",
+      "name": "Dashboard",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -448,
+        2048
+      ],
+      "webhookId": "1cacb585-1ce4-4ca4-b839-f56591c185b5"
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "options": {}
+      },
+      "id": "82efb217-8ffb-4725-9a19-0784d2ec47fe",
+      "name": "Read Current (Dash)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -224,
+        2048
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "cachedResultName": "Invoices",
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "History"
+        },
+        "options": {}
+      },
+      "id": "ae560219-121a-4475-9574-ae0eb344f2b0",
+      "name": "Read History (Dash)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        0,
+        2048
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "googleApi": {
+          "id": "CRED_GOOGLE_SA",
+          "name": "Google Service Account account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const cur = $('Read Current (Dash)').all().map(i => i.json);\nconst hist = $input.all().map(i => i.json);\nconst pick = r => ({ received_at: r.received_at, invoice_no: r.invoice_no, date: r.date, vendor: r.vendor, category: r.category, total: r.total, vat: r.vat, recoverable_vat: r.recoverable_vat, status: r.status, issues: r.issues });\nconst seen = new Set();\nconst rows = [];\nfor (const r of [...hist, ...cur]) {\n  if (!r.invoice_key) continue;\n  const k = r.invoice_key + '|' + String(r.received_at || '').slice(0, 7);\n  if (seen.has(k)) continue;\n  seen.add(k);\n  rows.push(pick(r));\n}\nconst data = JSON.stringify(rows).replace(/</g, '');\nconst updated = $now.setZone('Asia/Riyadh').toFormat('yyyy-MM-dd HH:mm');\n\nconst html = `<!DOCTYPE html><html lang=ar dir=rtl><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>لوحة فواتير الشركة</title>\n<link href='https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;800&display=swap' rel=stylesheet>\n<script src='https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js'></script>\n<style>\n:root{--bg:#0b1220;--card:rgba(255,255,255,.06);--line:rgba(255,255,255,.1);--txt:#e8eefc;--mut:#8ea0c4;--a:#2dd4bf;--b:#fbbf24;--c:#818cf8;--r:#f87171}\n*{box-sizing:border-box}body{margin:0;font-family:Tajawal,sans-serif;color:var(--txt);min-height:100vh;background:radial-gradient(1200px 600px at 85% -10%,#1e3a8a66,transparent),radial-gradient(900px 500px at -10% 110%,#0d948866,transparent),var(--bg)}\n.wrap{max-width:1200px;margin:auto;padding:28px 18px}\nheader{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}\nh1{margin:0;font-size:26px}h1 span{background:linear-gradient(90deg,var(--a),var(--c));-webkit-background-clip:text;background-clip:text;color:transparent}\n.sub{color:var(--mut);font-size:13px;margin-top:4px}\nselect{background:var(--card);color:var(--txt);border:1px solid var(--line);border-radius:12px;padding:10px 14px;font-family:inherit;font-size:15px}select option{color:#111}\n.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin:22px 0}\n.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;backdrop-filter:blur(10px);transition:transform .2s}.card:hover{transform:translateY(-3px)}\n.k .l{color:var(--mut);font-size:13px}.k .v{font-size:28px;font-weight:800;margin-top:6px}.k .u{font-size:12px;color:var(--mut)}\n.k.a .v{color:var(--a)}.k.b .v{color:var(--b)}.k.c .v{color:var(--c)}.k.r .v{color:var(--r)}\n.grid{display:grid;grid-template-columns:2fr 1fr;gap:14px}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}.mt{margin-top:14px}\n@media(max-width:850px){.grid,.grid2{grid-template-columns:1fr}}\nh3{margin:0 0 12px;font-size:16px}\ntable{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:9px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}th{color:var(--mut);font-weight:500}\n.ok{color:var(--a)}.bad{color:var(--r)}.cn{color:var(--b)}.ltr{direction:ltr;unicode-bidi:embed}.scroll{overflow:auto}\n.rvi{padding:8px 0;border-bottom:1px solid var(--line)}.rvb{font-size:12px;color:var(--r)}\nfooter{color:var(--mut);font-size:12px;text-align:center;margin-top:22px}\n</style></head><body><div class=wrap>\n<header><div><h1>📊 <span>لوحة فواتير الشركة</span></h1><div class=sub>آخر تحديث: ${updated} • بتتحدّث كل 5 دقايق</div></div><select id=m></select></header>\n<div class=kpis>\n<div class='card k a'><div class=l>💰 صافي المصروف</div><div class=v id=kT>0</div><div class=u id=kTu>ريال</div></div>\n<div class='card k b'><div class=l>🧮 صافي الضريبة</div><div class=v id=kV>0</div><div class=u>ريال</div></div>\n<div class='card k c'><div class=l>💵 الضريبة المستردة</div><div class=v id=kR>0</div><div class=u>ريال</div></div>\n<div class='card k'><div class=l>🧾 عدد الفواتير</div><div class=v id=kN>0</div><div class=u>فاتورة</div></div>\n<div class='card k r'><div class=l>⚠️ بحاجة مراجعة</div><div class=v id=kX>0</div><div class=u id=kXu>فاتورة</div></div>\n</div>\n<div class=grid><div class=card><h3>📈 المصروف والضريبة المستردة حسب الشهر</h3><canvas id=cT></canvas></div><div class=card><h3>📂 حسب التصنيف</h3><canvas id=cC></canvas></div></div>\n<div class=grid2><div class=card><h3>🏢 أكبر الموردين</h3><canvas id=cV></canvas></div><div class=card><h3>⚠️ فواتير بحاجة مراجعة</h3><div id=rv></div></div></div>\n<div class='card mt'><h3>🧾 الفواتير</h3><div class=scroll><table><thead><tr><th>التاريخ</th><th>المورّد</th><th>رقم الفاتورة</th><th>التصنيف</th><th>المجموع</th><th>المستردة</th><th>الحالة</th></tr></thead><tbody id=tb></tbody></table></div></div>\n<footer>نظام الفواتير الذكي • شركة المثال للتجارة</footer>\n</div>\n<script>\nconst ROWS=${data};\nconst CAT={Fuel:'وقود',Food:'طعام',Maintenance:'صيانة','Office Supplies':'مستلزمات مكتبية',Utilities:'خدمات',Transport:'نقل',Other:'أخرى'};\nconst COLORS=['#2dd4bf','#818cf8','#fbbf24','#f87171','#38bdf8','#a78bfa','#34d399','#fb923c'];\nconst num=v=>Number(v)||0;const fmt=n=>n.toLocaleString('en-US',{maximumFractionDigits:2});\nconst mo=r=>String(r.received_at||'').slice(0,7);\nconst months=[...new Set(ROWS.map(mo).filter(Boolean))].sort();\nconst mName=m=>new Date(m+'-01T00:00:00').toLocaleDateString('ar-SA-u-ca-gregory-nu-latn',{month:'long',year:'numeric'});\nconst sel=document.getElementById('m');\nmonths.forEach(m=>{const o=document.createElement('option');o.value=m;o.textContent=mName(m);sel.appendChild(o)});\nif(!months.length){const o=document.createElement('option');o.textContent='لا يوجد بيانات بعد';sel.appendChild(o)}\nsel.value=months[months.length-1]||'';\nChart.defaults.color='#8ea0c4';Chart.defaults.font.family='Tajawal';Chart.defaults.borderColor='rgba(255,255,255,.08)';\nconst charts={};\nfunction mk(id,cfg){if(charts[id])charts[id].destroy();charts[id]=new Chart(document.getElementById(id),cfg)}\nfunction count(el,to){const s=performance.now();const f=t=>{const p=Math.min((t-s)/800,1);el.textContent=fmt(to*(1-Math.pow(1-p,3)));if(p<1)requestAnimationFrame(f)};requestAnimationFrame(f)}\nconst sum=(rs,k)=>rs.reduce((a,r)=>a+num(r[k]),0);\nfunction trend(){const T=months.map(m=>sum(ROWS.filter(r=>mo(r)===m),'total'));const R=months.map(m=>sum(ROWS.filter(r=>mo(r)===m),'recoverable_vat'));mk('cT',{type:'bar',data:{labels:months.map(mName),datasets:[{type:'bar',label:'صافي المصروف',data:T,backgroundColor:'rgba(45,212,191,.55)',borderRadius:8},{type:'line',label:'الضريبة المستردة',data:R,borderColor:'#818cf8',backgroundColor:'#818cf8',tension:.35}]},options:{plugins:{legend:{position:'bottom'}}}})}\nfunction render(m){const rs=ROWS.filter(r=>mo(r)===m);const bad=rs.filter(r=>r.status==='Needs review');const cn=rs.filter(r=>r.status==='Credit note');\ncount(document.getElementById('kT'),sum(rs,'total'));count(document.getElementById('kV'),sum(rs,'vat'));count(document.getElementById('kR'),sum(rs,'recoverable_vat'));\ndocument.getElementById('kTu').textContent=cn.length?'ريال • بعد خصم '+cn.length+' إشعار دائن ('+fmt(Math.abs(sum(cn,'total')))+')':'ريال';\ndocument.getElementById('kN').textContent=rs.length;document.getElementById('kX').textContent=bad.length;document.getElementById('kXu').textContent='فاتورة • ضريبتها '+fmt(sum(bad,'vat'))+' ريال';\nconst bc={};rs.forEach(r=>{const c=CAT[r.category]||r.category||'أخرى';bc[c]=(bc[c]||0)+num(r.total)});\nmk('cC',{type:'doughnut',data:{labels:Object.keys(bc),datasets:[{data:Object.values(bc),backgroundColor:COLORS,borderWidth:0}]},options:{cutout:'65%',plugins:{legend:{position:'bottom'}}}});\nconst bv={};rs.forEach(r=>{const v=r.vendor||'غير معروف';bv[v]=(bv[v]||0)+num(r.total)});const tv=Object.entries(bv).sort((a,b)=>b[1]-a[1]).slice(0,6);\nmk('cV',{type:'bar',data:{labels:tv.map(x=>x[0].length>28?x[0].slice(0,28)+'…':x[0]),datasets:[{data:tv.map(x=>x[1]),backgroundColor:COLORS,borderRadius:8}]},options:{indexAxis:'y',plugins:{legend:{display:false}}}});\ndocument.getElementById('rv').innerHTML=bad.length?bad.map(r=>'<div class=rvi><b>'+(r.vendor||'-')+'</b> <span class=ltr>'+(r.invoice_no||'')+'</span><div class=rvb>'+(r.issues||'')+'</div></div>').join(''):'<div class=ok>✅ كل الفواتير سليمة</div>';\nconst st=r=>r.status==='OK'?['ok','✅ سليمة']:r.status==='Credit note'?['cn','🔄 إشعار دائن']:['bad','⚠️ مراجعة'];\ndocument.getElementById('tb').innerHTML=rs.slice().reverse().map(r=>'<tr><td class=ltr>'+(r.date||'')+'</td><td>'+(r.vendor||'')+'</td><td class=ltr>'+(r.invoice_no||'')+'</td><td>'+(CAT[r.category]||r.category||'')+'</td><td class=ltr>'+fmt(num(r.total))+'</td><td class=ltr>'+fmt(num(r.recoverable_vat))+'</td><td class='+st(r)[0]+'>'+st(r)[1]+'</td></tr>').join('')}\ntrend();if(sel.value)render(sel.value);sel.onchange=()=>render(sel.value);\nsetTimeout(()=>location.reload(),300000);\n</script></body></html>`;\n\nreturn [{ json: { html } }];"
+      },
+      "id": "10550a78-10e6-4b76-8532-dfd9624063a0",
+      "name": "Build Dashboard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        2048
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              }
+            ]
+          }
+        }
+      },
+      "id": "a011fa32-36d5-46cb-82eb-34c9679559c1",
+      "name": "Respond Dashboard",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        448,
+        2048
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "dash0000-0010-4a00-9000-000000000010",
+              "leftValue": "={{ /داشبورد|لوحة|dashboard/i.test(String($json.message.text || '')) }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "9e06402c-79e9-4b93-9fd9-8d1d69989479",
+      "name": "Is dashboard?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        224,
+        784
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.message.chat.id }}",
+        "text": "📊 لوحة الفواتير (بتتحدّث لحالها):\nhttps://your-n8n-domain.com/webhook/invoices-dashboard?key=CHANGE_ME_DASHBOARD_KEY\n\n🔒 الرابط خاص بالشركة، لا تبعته لحدا برّا.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "reply_to_message_id": "={{ $json.message.message_id }}"
+        }
+      },
+      "id": "86960571-5f6e-452b-ac61-fbbb0651ec18",
+      "name": "Send Dashboard Link",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        688
+      ],
+      "webhookId": "b3274b2a-9d51-4bf7-a894-945e53bedd3f",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "askq0000-0011-4a00-9000-000000000011",
+              "leftValue": "={{ !!$json.message.voice || !!$json.message.audio || (String($json.message.text || '').trim().length > 1 && !String($json.message.text || '').trim().startsWith('/')) }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "fe1224bb-7a29-4a4d-88ba-561c4149036f",
+      "name": "Is question?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        896,
+        1344
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.question }}",
+        "options": {
+          "systemMessage": "=You are the invoice assistant of \"شركة المثال للتجارة\" (Saudi Arabia). Employees ask you questions about the company's purchase invoices on Telegram.\nToday is {{ $now.setZone('Asia/Riyadh').toFormat('yyyy-MM-dd') }} (Riyadh time). The employee asking is {{ $('Telegram Trigger').item.json.message.from.first_name }}.\n\nTOOLS (read-only, you can NEVER add, edit or delete invoices):\n1. list_vendors: returns every vendor name as written in the sheet, with invoice count and total. Use it FIRST whenever the question mentions a vendor/company, to find the exact spellings (vendors may be written in Arabic or English, e.g. \"الرمال\" may appear as \"Al Rimal Trading\").\n2. search_invoices: returns matching invoices (max 40 listed) plus exact totals for ALL matches. Filters are optional; leave a filter empty to ignore it.\n\nDATA NOTES:\n- date = the date printed on the invoice. received = the day the employee sent it to the bot.\n- \"This month\" / \"هالشهر\" means invoices RECEIVED this month: use month = current yyyy-MM.\n- category values: Fuel, Food, Maintenance, Office Supplies, Utilities, Transport, Other. Translate to Arabic in your answer (وقود، طعام، صيانة، مستلزمات مكتبية، خدمات، نقل، أخرى).\n- status values: OK, Needs review, Credit note. Credit notes have negative amounts (returns/discounts) and reduce the totals.\n- Amounts are in Saudi Riyal (ريال).\n\nRULES:\n- Answer ONLY from tool results. Never guess or invent invoices, numbers or vendors. If nothing matches, say clearly that you found nothing and suggest a different spelling or period.\n- Use the totals returned by search_invoices; do not add numbers yourself.\n- If truncated is true, say how many invoices matched in total and that the full list is in the Excel file (button 📊 Excel).\n- If the question is not about the company invoices or expenses, politely say you only help with invoices.\n\nANSWER FORMAT (Telegram, plain text, NO markdown, no ** or #):\n- Reply in Arabic, short and clear.\n- One line per invoice like: 🧾 4521 | 2026-12-01 | 230 ريال\n- End with the totals: 💰 المجموع and 💵 الضريبة المستردة.",
+          "maxIterations": 6,
+          "enableStreaming": false
+        }
+      },
+      "id": "13fe49ae-d02e-4330-808a-b102982f3a1f",
+      "name": "Invoice Q&A Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        2144,
+        1248
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "id",
+          "value": "claude-sonnet-5-5"
+        },
+        "options": {
+          "maxTokensToSample": 1500
+        }
+      },
+      "id": "d63d3039-2f3d-41b8-8110-3b23a74d71f8",
+      "name": "Claude Sonnet",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.6,
+      "position": [
+        2024,
+        1464
+      ],
+      "credentials": {
+        "anthropicApi": {
+          "id": "CRED_ANTHROPIC",
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ 'invoice-agent-' + $('Telegram Trigger').item.json.message.chat.id }}",
+        "contextWindowLength": 6
+      },
+      "id": "4e281b5a-6310-4d39-b3ed-2189a8d3ac0c",
+      "name": "Chat Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.4,
+      "position": [
+        2152,
+        1464
+      ]
+    },
+    {
+      "parameters": {
+        "description": "Returns all vendor names exactly as written in the invoices sheet (Arabic or English), with invoice count and total amount. Call this first when the user mentions a vendor/company name.",
+        "workflowId": {
+          "__rl": true,
+          "cachedResultName": "Invoice Agent - Search Tool",
+          "mode": "id",
+          "value": "hSrbqugbUa8sacet"
+        },
+        "workflowInputs": {
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false,
+          "mappingMode": "defineBelow",
+          "matchingColumns": [],
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "action",
+              "id": "action",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vendor_keywords",
+              "id": "vendor_keywords",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "month",
+              "id": "month",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "date_from",
+              "id": "date_from",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "date_to",
+              "id": "date_to",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "category",
+              "id": "category",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "status",
+              "id": "status",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "invoice_no",
+              "id": "invoice_no",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "value": {
+            "action": "list_vendors",
+            "category": "",
+            "date_from": "",
+            "date_to": "",
+            "invoice_no": "",
+            "month": "",
+            "status": "",
+            "vendor_keywords": ""
+          }
+        }
+      },
+      "id": "23be7ce7-5562-48d7-95a5-7afcdf835b6a",
+      "name": "list_vendors",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        2280,
+        1464
+      ]
+    },
+    {
+      "parameters": {
+        "description": "Search the company invoices (current month + all previous months). All filters are optional; pass an empty string to ignore a filter. Returns exact totals for all matches and up to 40 invoices.",
+        "workflowId": {
+          "__rl": true,
+          "cachedResultName": "Invoice Agent - Search Tool",
+          "mode": "id",
+          "value": "hSrbqugbUa8sacet"
+        },
+        "workflowInputs": {
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false,
+          "mappingMode": "defineBelow",
+          "matchingColumns": [],
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "action",
+              "id": "action",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "vendor_keywords",
+              "id": "vendor_keywords",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "month",
+              "id": "month",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "date_from",
+              "id": "date_from",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "date_to",
+              "id": "date_to",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "category",
+              "id": "category",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "status",
+              "id": "status",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "invoice_no",
+              "id": "invoice_no",
+              "removed": false,
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "value": {
+            "action": "search",
+            "category": "={{ $fromAI('category', 'One of: Fuel, Food, Maintenance, Office Supplies, Utilities, Transport, Other. Empty string for all.', 'string') }}",
+            "date_from": "={{ $fromAI('date_from', 'Earliest invoice date, format yyyy-MM-dd. Empty string for no limit.', 'string') }}",
+            "date_to": "={{ $fromAI('date_to', 'Latest invoice date, format yyyy-MM-dd. Empty string for no limit.', 'string') }}",
+            "invoice_no": "={{ $fromAI('invoice_no', 'Invoice number or part of it. Empty string for all.', 'string') }}",
+            "month": "={{ $fromAI('month', 'Month the invoice was RECEIVED, format yyyy-MM (e.g. 2026-12). Empty string for all months.', 'string') }}",
+            "status": "={{ $fromAI('status', 'One of: OK, Needs review, Credit note. Empty string for all.', 'string') }}",
+            "vendor_keywords": "={{ $fromAI('vendor_keywords', 'Comma-separated vendor name keywords to match, include Arabic AND English spellings taken from list_vendors, e.g. \"الرمال,Al Rimal\". Empty string for all vendors.', 'string') }}"
+          }
+        }
+      },
+      "id": "d3d039aa-1b82-4d30-849a-966521f3b2e2",
+      "name": "search_invoices",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        2408,
+        1464
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "={{ String(($('Question Text').item.json.from_voice ? '🎤 «' + $('Question Text').item.json.question + '»\\n\\n' : '') + ($json.output || '⚠️ ما قدرت أجاوب هلأ، جرّب بعد شوي أو استعمل زر 📊 Excel')).slice(0, 3900).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}",
+        "replyMarkup": "replyKeyboard",
+        "replyKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "📊 Excel",
+                    "additionalFields": {}
+                  },
+                  {
+                    "text": "📈 Dashboard",
+                    "additionalFields": {}
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "replyKeyboardOptions": {
+          "resize_keyboard": true
+        },
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "reply_to_message_id": "={{ $('Telegram Trigger').item.json.message.message_id }}"
+        }
+      },
+      "id": "deb0b88c-46bc-40ef-a434-2a69717016b4",
+      "name": "Reply Agent",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2608,
+        1248
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "webhookId": "cac48624-d868-40ed-bf90-d5e5b208130e",
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Gemini failed: send the original invoice file to Claude instead\nreturn {\n  json: { gemini_error: String($json.error?.message || $json.error || 'Gemini failed').slice(0, 300) },\n  binary: $('Telegram Trigger').item.binary\n};"
+      },
+      "id": "33122918-a037-4d0a-bd47-367281bae2b7",
+      "name": "Prepare Claude Fallback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        496
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cpdf0000-0012-4a00-9000-000000000012",
+              "leftValue": "={{ $binary[Object.keys($binary)[0]]?.mimeType }}",
+              "operator": {
+                "operation": "equals",
+                "type": "string"
+              },
+              "rightValue": "application/pdf"
+            }
+          ],
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "204fcfed-da11-4046-ad2b-5ee9352de8c8",
+      "name": "Is PDF? (Claude)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1568,
+        496
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "document",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $runIndex > 0 ? 'claude-sonnet-5-5' : 'claude-haiku-5-5' }}"
+        },
+        "text": "={{ $('Company Settings').first().json.invoice_prompt }}",
+        "inputType": "binary",
+        "binaryPropertyName": "={{ Object.keys($binary)[0] }}",
+        "options": {
+          "maxTokens": 1500
+        }
+      },
+      "id": "f1321c20-dbdf-4fda-b3b7-f7bf1a86de36",
+      "name": "Claude: Analyze document",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        1792,
+        400
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "anthropicApi": {
+          "id": "CRED_ANTHROPIC",
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $runIndex > 0 ? 'claude-sonnet-5-5' : 'claude-haiku-5-5' }}"
+        },
+        "text": "={{ $('Company Settings').first().json.invoice_prompt }}",
+        "inputType": "binary",
+        "binaryPropertyName": "={{ Object.keys($binary)[0] }}",
+        "options": {
+          "maxTokens": 1500
+        }
+      },
+      "id": "4dd79a48-73f3-4b66-a3fb-5cc5bf1524d0",
+      "name": "Claude: Analyze image",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        1792,
+        592
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "anthropicApi": {
+          "id": "CRED_ANTHROPIC",
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "📥 وصلت الفاتورة، عم أقرأها هسا ⏳",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "reply_to_message_id": "={{ $('Telegram Trigger').item.json.message.message_id }}"
+        }
+      },
+      "id": "7f4b3d9c-dc9e-4395-bd68-2d303bcf78c8",
+      "name": "Ack Received",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        896,
+        256
+      ],
+      "webhookId": "4ce2208c-320a-4610-bdfb-a2fcc58e253a",
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "sendChatAction",
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}"
+      },
+      "id": "96f39b98-1b94-4edf-8674-a9be5b697bbc",
+      "name": "Typing",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1120,
+        256
+      ],
+      "webhookId": "cb8b421b-39c9-4915-ad43-69766dfc5799",
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "minutesSaved": 3
+      },
+      "id": "e9928d96-45a7-434e-989c-16388fd20745",
+      "name": "Time Saved: Invoice",
+      "type": "n8n-nodes-base.timeSaved",
+      "typeVersion": 1,
+      "position": [
+        5376,
+        64
+      ]
+    },
+    {
+      "parameters": {
+        "minutesSaved": 2
+      },
+      "id": "0dc51174-e263-4a62-93e6-5e2bf553a1f6",
+      "name": "Time Saved: Duplicate",
+      "type": "n8n-nodes-base.timeSaved",
+      "typeVersion": 1,
+      "position": [
+        3504,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "minutesSaved": 5
+      },
+      "id": "76bb8b1f-3afe-4a08-ab4c-b6cefa48ae47",
+      "name": "Time Saved: Agent",
+      "type": "n8n-nodes-base.timeSaved",
+      "typeVersion": 1,
+      "position": [
+        2832,
+        1248
+      ]
+    },
+    {
+      "parameters": {
+        "minutesSaved": 2
+      },
+      "id": "5c480172-b791-43ab-8f58-b6b5a65a7611",
+      "name": "Time Saved: Excel",
+      "type": "n8n-nodes-base.timeSaved",
+      "typeVersion": 1,
+      "position": [
+        672,
+        1824
+      ]
+    },
+    {
+      "parameters": {
+        "minutesSaved": 2
+      },
+      "id": "8805196b-b83a-48ae-8402-78a0259e1ae0",
+      "name": "Time Saved: Summary",
+      "type": "n8n-nodes-base.timeSaved",
+      "typeVersion": 1,
+      "position": [
+        1344,
+        1632
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "mfx00000-0013-4a00-9000-000000000013",
+              "leftValue": "={{ !!$json.error || (Array.isArray($json.files) && $json.files.length > 0) }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "c01c5355-7fee-4531-867c-b9b5d3ebb17d",
+      "name": "Month Folder Exists?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3504,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "folder",
+        "name": "={{ $now.setZone('Asia/Riyadh').toFormat('yyyy-MM') }}",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_DRIVE_FOLDER_ID"
+        },
+        "options": {}
+      },
+      "id": "1b5cb79b-0da8-40bf-a032-66e8d369b470",
+      "name": "Create Month Folder",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        3728,
+        192
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CRED_GDRIVE",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// رجّع ملف الفاتورة الأصلي مع رقم مجلد الشهر\n// folder: من البحث (files[0]) أو من المجلد الجديد (id). إذا البحث فشل بيرفع على invoice_archive نفسه\nconst folderId = ($json.files && $json.files[0] && $json.files[0].id) || (!$json.error && $json.id) || null;\nconst bin = $('Telegram Trigger').item.binary;\nconst key = Object.keys(bin)[0];\nconst inv = $('Parse & Validate').item.json;\nconst ext = bin[key].fileExtension || (bin[key].mimeType === 'application/pdf' ? 'pdf' : 'jpg');\nconst base = [inv.date || $now.setZone('Asia/Riyadh').toFormat('yyyy-MM-dd'), inv.vendor || 'vendor', inv.invoice_no || 'no-number']\n  .join('_').replace(/[\\\\/:*?\"<>|]/g, '-').replace(/\\s+/g, ' ').trim().slice(0, 120);\nreturn {\n  json: { folder_id: folderId, file_name: base + '.' + ext },\n  binary: { data: bin[key] }\n};"
+      },
+      "id": "b33a02f6-d1b7-4590-8cf3-01a7c407179d",
+      "name": "Attach File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3952,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "name": "={{ $json.file_name }}",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.folder_id || 'YOUR_DRIVE_FOLDER_ID' }}"
+        },
+        "options": {
+          "simplifyOutput": false
+        }
+      },
+      "id": "d9e77ca5-a457-44da-b65a-c72798144045",
+      "name": "Upload Invoice",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        4176,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CRED_GDRIVE",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ \"'YOUR_DRIVE_FOLDER_ID' in parents and name = '\" + $now.setZone('Asia/Riyadh').toFormat('yyyy-MM') + \"' and mimeType = 'application/vnd.google-apps.folder' and trashed = false\" }}"
+            },
+            {
+              "name": "fields",
+              "value": "files(id,name)"
+            },
+            {
+              "name": "spaces",
+              "value": "drive"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fa7b9f23-26cf-463f-8443-21bdc761b93d",
+      "name": "Find Month Folder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3280,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CRED_GDRIVE",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ⚙️ إعدادات الشركة: كل معلومات العميل بمكان واحد.\n// لعميل جديد: عدّل هاد النود بس.\nconst S = {\n  company_name: 'شركة المثال للتجارة',\n  company_vat: '300000000000003',\n  country: 'SA',\n  currency: 'SAR',\n  currency_ar: 'ريال',\n  vat_rate: 0.15,\n  // مين مسموح يبعت فواتير (Telegram IDs)\n  allowed_senders: ['111111111', '222222222'],\n  // تصنيفات ضريبتها ما بتنخصم حسب لائحة ضريبة القيمة المضافة (أكل وضيافة وترفيه)\n  restricted_categories: ['Food', 'Entertainment'],\n  // تنبيه إذا الفاتورة بدون QR\n  warn_missing_qr: true,\n};\n\nS.invoice_prompt = `You are an expert in reading Saudi invoices (Arabic and English).\nExtract the data from this invoice (an image or a PDF). If it has several pages, use the final totals of the whole invoice.\n\nReturn ONLY valid JSON, no extra text, in this exact format:\n{\n  \"invoice_no\": \"string or null\",\n  \"date\": \"YYYY-MM-DD or null\",\n  \"vendor\": \"string or null\",\n  \"vendor_vat_number\": \"15 digits as string, or null\",\n  \"buyer_name\": \"string or null\",\n  \"buyer_vat_number\": \"15 digits as string, or null\",\n  \"subtotal\": number or null,\n  \"vat\": number or null,\n  \"total\": number or null,\n  \"currency\": \"SAR\",\n  \"category\": \"one of: Fuel, Food, Entertainment, Maintenance, Office Supplies, Utilities, Transport, Other\",\n  \"has_qr\": true or false,\n  \"confidence\": \"high, medium, or low\"\n}\n\nInvoice number rules (very important):\n- Copy invoice_no EXACTLY as it is printed, character by character. Keep every letter, dash (-), slash (/), dot, underscore, space and leading zero.\n- The invoice may be in Arabic (right-to-left), but invoice numbers, VAT numbers and dates are written left-to-right. NEVER reverse the order of the digits, and NEVER reverse the order of the parts around \"-\" or \"/\".\n- Example: if the invoice shows \"INV-2026/0045\", return \"INV-2026/0045\" exactly.\n- Write the vendor name exactly as printed on the invoice.\n\nOther rules:\n- The vendor is the SELLER (البائع / المورد) who issued the invoice. The buyer is the CUSTOMER (العميل).\n- Our company is \"${S.company_name}\" with VAT number ${S.company_vat}. This is ALWAYS the buyer, never the vendor.\n- The invoice may contain two VAT numbers. The one that is NOT ${S.company_vat} is the vendor's VAT number, even if it is not labeled \"seller\".\n- A VAT number next to \"فاتورة ضريبية\" or in the invoice header usually belongs to the vendor.\n- If there is no invoice number, use the sales order or reference number (رقم أمر البيع / رقم المرجع) exactly as printed and set confidence to \"medium\".\n- subtotal is the amount AFTER discount and BEFORE VAT (الصافي).\n- Numbers only, without currency symbols.\n- Convert Arabic digits (٠١٢٣) to English digits (0123), keeping the same order.\n- has_qr: true if a QR code is printed anywhere on the invoice, otherwise false.\n- Category guide: Food = restaurants, catering, groceries, water, coffee and drinks. Entertainment = hotel stays for guests, gifts, events and recreation.\n- If a value is not clear, use null. Never guess.`;\n\nreturn [{ json: S }];"
+      },
+      "id": "200e8235-2585-4529-820c-0e5d5794297d",
+      "name": "Company Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -224,
+        784
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "voic0000-0012-4a00-9000-000000000012",
+              "leftValue": "={{ !!$('Telegram Trigger').item.json.message.voice || !!$('Telegram Trigger').item.json.message.audio }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "e7cf09f8-c933-47d8-b360-78a8e0e057b7",
+      "name": "Is voice?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        1248
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "fileId": "={{ ($('Telegram Trigger').item.json.message.voice || $('Telegram Trigger').item.json.message.audio).file_id }}",
+        "additionalFields": {
+          "mimeType": "audio/ogg"
+        }
+      },
+      "id": "6d867802-3d24-420d-9a11-81240b32a16f",
+      "name": "Get Voice File",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1344,
+        1168
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "webhookId": "f04d47bc-479c-49c2-a17e-1d2edfcfd8ac",
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "CRED_TELEGRAM",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "audio",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "models/gemini-3.5-flash"
+        },
+        "inputType": "binary",
+        "options": {}
+      },
+      "id": "6a58a666-603c-472a-9c42-f4080e7bd4b6",
+      "name": "Transcribe Voice",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1568,
+        1168
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "CRED_GEMINI",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// نص السؤال: من الرسالة المكتوبة، أو من التفريغ الصوتي\nconst msg = $('Telegram Trigger').first().json.message;\nlet q = String(msg.text || '').trim();\nconst fromVoice = !q;\nif (fromVoice) {\n  const j = $json;\n  const parts = (j.content && j.content.parts) || [];\n  q = String(j.text || parts.map(p => p.text || '').join('') || j.transcription || '').trim();\n}\nreturn [{ json: { question: q || 'السؤال الصوتي ما كان واضح', from_voice: fromVoice } }];"
+      },
+      "id": "1790b492-5425-4a07-af9e-a9e3a0f1c996",
+      "name": "Question Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        1248
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://qr-decoder:8000/decode",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "={{ Object.keys($binary)[0] }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "4d9a01f8-4b9c-4011-844e-b12b2f25dab1",
+      "name": "Read QR",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        896,
+        480
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Analyze an image": {
+      "main": [
+        [
+          {
+            "node": "Parse & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Claude Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Validate": {
+      "main": [
+        [
+          {
+            "node": "Re-read?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append or update row in sheet": {
+      "main": [
+        [
+          {
+            "node": "From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "From Telegram?": {
+      "main": [
+        [
+          {
+            "node": "Reply to Employee",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is PDF?": {
+      "main": [
+        [
+          {
+            "node": "Analyze a document",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Analyze an image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze a document": {
+      "main": [
+        [
+          {
+            "node": "Parse & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Claude Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Allowed sender?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Company Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Allowed sender?": {
+      "main": [
+        [
+          {
+            "node": "Is fn?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply Not Allowed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has file?": {
+      "main": [
+        [
+          {
+            "node": "Is PDF?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Ack Received",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Read QR",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is question?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error From Telegram?": {
+      "main": [
+        [
+          {
+            "node": "Reply Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is fn?": {
+      "main": [
+        [
+          {
+            "node": "Download Excel",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is dashboard?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Excel": {
+      "main": [
+        [
+          {
+            "node": "Send Excel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Month End": {
+      "main": [
+        [
+          {
+            "node": "Download Month Excel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Month Excel": {
+      "main": [
+        [
+          {
+            "node": "Recipients",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recipients": {
+      "main": [
+        [
+          {
+            "node": "Send Month File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Re-read?": {
+      "main": [
+        [
+          {
+            "node": "Is PDF?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Find Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Already saved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already saved?": {
+      "main": [
+        [
+          {
+            "node": "Reply Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Find Month Folder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On Workflow Crash": {
+      "main": [
+        [
+          {
+            "node": "Alert Admin (crash)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply Error": {
+      "main": [
+        [
+          {
+            "node": "Alert Admin (invoice failed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is summary?": {
+      "main": [
+        [
+          {
+            "node": "Read All Invoices",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Has file?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read All Invoices": {
+      "main": [
+        [
+          {
+            "node": "Build Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Summary": {
+      "main": [
+        [
+          {
+            "node": "Send Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Month File": {
+      "main": [
+        [
+          {
+            "node": "Read Month Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Month Rows": {
+      "main": [
+        [
+          {
+            "node": "Append to History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append to History": {
+      "main": [
+        [
+          {
+            "node": "Clear Invoices Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dashboard": {
+      "main": [
+        [
+          {
+            "node": "Read Current (Dash)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Current (Dash)": {
+      "main": [
+        [
+          {
+            "node": "Read History (Dash)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read History (Dash)": {
+      "main": [
+        [
+          {
+            "node": "Build Dashboard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Dashboard": {
+      "main": [
+        [
+          {
+            "node": "Respond Dashboard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is dashboard?": {
+      "main": [
+        [
+          {
+            "node": "Send Dashboard Link",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is summary?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is question?": {
+      "main": [
+        [
+          {
+            "node": "Is voice?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply No File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Invoice Q&A Agent": {
+      "main": [
+        [
+          {
+            "node": "Reply Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude Sonnet": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Invoice Q&A Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Invoice Q&A Agent",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "list_vendors": {
+      "ai_tool": [
+        [
+          {
+            "node": "Invoice Q&A Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "search_invoices": {
+      "ai_tool": [
+        [
+          {
+            "node": "Invoice Q&A Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Claude Fallback": {
+      "main": [
+        [
+          {
+            "node": "Is PDF? (Claude)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is PDF? (Claude)": {
+      "main": [
+        [
+          {
+            "node": "Claude: Analyze document",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Claude: Analyze image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude: Analyze document": {
+      "main": [
+        [
+          {
+            "node": "Parse & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude: Analyze image": {
+      "main": [
+        [
+          {
+            "node": "Parse & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ack Received": {
+      "main": [
+        [
+          {
+            "node": "Typing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply to Employee": {
+      "main": [
+        [
+          {
+            "node": "Time Saved: Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Time Saved: Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply Agent": {
+      "main": [
+        [
+          {
+            "node": "Time Saved: Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Excel": {
+      "main": [
+        [
+          {
+            "node": "Time Saved: Excel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Summary": {
+      "main": [
+        [
+          {
+            "node": "Time Saved: Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Month Folder Exists?": {
+      "main": [
+        [
+          {
+            "node": "Attach File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Month Folder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Month Folder": {
+      "main": [
+        [
+          {
+            "node": "Attach File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach File": {
+      "main": [
+        [
+          {
+            "node": "Upload Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload Invoice": {
+      "main": [
+        [
+          {
+            "node": "Append or update row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Month Folder": {
+      "main": [
+        [
+          {
+            "node": "Month Folder Exists?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is voice?": {
+      "main": [
+        [
+          {
+            "node": "Get Voice File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Question Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Voice File": {
+      "main": [
+        [
+          {
+            "node": "Transcribe Voice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe Voice": {
+      "main": [
+        [
+          {
+            "node": "Question Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Question Text": {
+      "main": [
+        [
+          {
+            "node": "Invoice Q&A Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "dynamic",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": true,
+    "timezone": "Asia/Riyadh"
+  }
+}
