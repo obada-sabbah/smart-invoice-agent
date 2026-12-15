@@ -50,9 +50,9 @@ flowchart LR
 - Dashboard page
 - Gemini first, Claude as fallback, with retries on every step
 
-## Results (pilot with a real Saudi company)
+## Results (delivered to a real Saudi company)
 
-The system runs in production for a Saudi HVAC company. First 2 weeks of the pilot (December 2026):
+Completed project (December 2026), delivered to a Saudi HVAC company. Results from the first 2 weeks of real use:
 
 | | |
 |---|---|
