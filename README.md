@@ -23,7 +23,7 @@ flowchart LR
     V --> D["📁 Google Drive<br/>file archived by month"]
     D --> S["📊 Google Sheets<br/>one row per invoice"]
     S --> R["💬 Reply to employee"]
-    C --> AG["💡 Q&A agent<br/>Claude + search tool"]
+    C --> AG["💡 Smart assistant<br/>answers any question<br/>Claude + search tool"]
     AG --> S
     S --> W["🗓️ Reports workflow<br/>weekly · quarterly VAT (Excel)<br/>deadline reminder"]
     S --> DB["📈 Dashboard page"]
@@ -31,7 +31,7 @@ flowchart LR
 
 ## Screenshots
 
-| Employee sends an invoice | Ask questions in Arabic | Expenses dashboard |
+| Employee sends an invoice | Ask any question in Arabic | Expenses dashboard |
 |---|---|---|
 | ![Bot](docs/bot-demo.jpg) | ![Agent](docs/agent-demo.jpg) | ![Dashboard](docs/dashboard-demo.jpg) |
 
@@ -45,7 +45,7 @@ flowchart LR
 - Restricted input VAT (food, hospitality, entertainment) is not counted as recoverable
 - Credit notes are subtracted
 - Invoice files archived in Google Drive by month, with the link in the sheet
-- AI agent that answers questions about invoices, by text or voice message
+- Smart assistant that answers any question, by text or voice message: invoice questions from the real data ("How much did we pay this supplier?"), and general questions such as VAT rules, Excel or writing a message
 - Weekly report, quarterly VAT report with Excel, and a reminder before the VAT deadline
 - Dashboard page
 - Gemini first, Claude as fallback, with retries on every step
@@ -92,7 +92,11 @@ Saudi VAT rules restrict the input VAT on food, hospitality and entertainment.
 
 **7. Many employees, many questions.**
 Managers kept asking "how much did we pay supplier X?".
-→ A Q&A agent (Claude) with a read-only search tool. The tool does the filtering in code (Arabic text normalization, dates, totals), so the model gets a small answer instead of the whole sheet. This keeps each question at about 5k tokens. Employees can also ask by voice message.
+→ A smart assistant (Claude) with a read-only search tool. The tool does the filtering in code (Arabic text normalization, dates, totals), so the model gets a small answer instead of the whole sheet. This keeps each question at about 5k tokens. Invoice answers come only from the tool results; any other question (VAT rules, Excel, writing a message) is answered from general knowledge. It never guesses that an unknown name is one of the suppliers. Employees can also ask by voice message.
+
+**8. The assistant stopped answering after a few questions.**
+The model "thinks" before it answers, and each thinking block is tied to the full conversation before it. The chat memory kept only the last few messages, so older messages were cut, the history no longer matched, and the API rejected every request.
+→ The model does not allow turning thinking off, so I fixed the memory instead: a larger window and a new conversation for each employee every day. The history is never cut in the middle of a conversation.
 
 ## Repository
 
