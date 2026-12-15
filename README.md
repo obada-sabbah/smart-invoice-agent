@@ -50,6 +50,50 @@ flowchart LR
 - Dashboard page
 - Gemini first, Claude as fallback, with retries on every step
 
+## Results (pilot with a real Saudi company)
+
+The system runs in production for a Saudi HVAC company. First 2 weeks of the pilot (December 2026):
+
+| | |
+|---|---|
+| Real invoices recorded | **25** |
+| Different suppliers | **21** |
+| Invoice types | Arabic and English, photos and PDF, multi-page |
+| Time per invoice (photo → saved row + reply) | **about 25 seconds**, instead of about 3 minutes by hand |
+| Credit notes handled automatically | 1 (subtracted from expenses and VAT) |
+| Invoices flagged for review | 1 (the VAT on the invoice was not 15%, a real problem on the invoice) |
+
+Client amounts are not shown on purpose.
+
+## Challenges and how I solved them
+
+**1. The AI reversed invoice numbers in Arabic invoices.**
+Arabic is written right to left, but invoice numbers and VAT numbers are written left to right. The model sometimes returned `2026/0045-INV` instead of `INV-2026/0045`.
+→ I rewrote the prompt with strict rules and examples ("copy character by character, never reverse the parts around `-` or `/`"), and added a VAT number check (15 digits, starts and ends with 3) that sends wrong reads to a second, stronger model.
+
+**2. One AI provider is a single point of failure.**
+When Gemini was slow or down, invoices were lost.
+→ Gemini reads first (fast and cheap). If it fails, the same file goes to Claude automatically. A cheap model is tried first, and a stronger model on the retry. Every network step has retries.
+
+**3. An underscore broke the bot's replies.**
+An invoice number like `11_13088` made Telegram reject the message, because `_` means italic in Markdown.
+→ All replies now use HTML mode, and every value is escaped (`&`, `<`, `>`).
+
+**4. The Drive archive created a new month folder for every invoice.**
+The search step returned "Forbidden", so the workflow thought the folder did not exist.
+→ I replaced it with a direct call to the Google Drive API that searches by exact name. If the search fails for any reason, the file goes to the main archive folder, so it never creates duplicate folders.
+
+**5. The AI can misread a number. How do we know?**
+→ Saudi e-invoices have a QR code with the seller name, VAT number, total and VAT (ZATCA TLV format). I built a small Python service that finds the QR in photos and PDFs and decodes it. If the printed totals do not match the QR, the invoice goes to review. The QR is also used to fill a missing vendor name.
+
+**6. Not all VAT can be recovered.**
+Saudi VAT rules restrict the input VAT on food, hospitality and entertainment.
+→ These invoices are still recorded, but their VAT is not counted as recoverable, and the employee gets a note.
+
+**7. Many employees, many questions.**
+Managers kept asking "how much did we pay supplier X?".
+→ A Q&A agent (Claude) with a read-only search tool. The tool does the filtering in code (Arabic text normalization, dates, totals), so the model gets a small answer instead of the whole sheet. This keeps each question at about 5k tokens. Employees can also ask by voice message.
+
 ## Repository
 
 | Folder | Content |
